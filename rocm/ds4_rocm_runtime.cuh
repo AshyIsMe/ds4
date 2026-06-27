@@ -970,7 +970,55 @@ static int cuda_stream_resident_evict_one(
 }
 
 static uint64_t cuda_stream_resident_free_reserve_bytes(void) {
-    return 16ull * 1024ull * 1024ull * 1024ull;
+    /* Explicit override (MiB) wins, for tuning per machine. */
+    const char *env = getenv("DS4_ROCM_STREAM_FREE_RESERVE_MIB");
+    if (env != NULL) {
+        char *end = NULL;
+        unsigned long long mib = strtoull(env, &end, 10);
+        if (end != env && *end == '\0') {
+            return (uint64_t)mib * 1048576ull;
+        }
+    }
+
+    size_t free_b = 0;
+    size_t total_b = 0;
+    uint64_t total = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        total = (uint64_t)total_b;
+    } else {
+        (void)cudaGetLastError();
+    }
+
+    /* The reserve protects device memory that this process still needs while
+     * the (greedily filled) streaming expert cache grows: cuBLAS/hipBLASLt
+     * workspaces, transient graph buffers, per-step selected-expert staging
+     * buffers, and driver bookkeeping.
+     *
+     * On a unified-memory APU (e.g. Strix Halo) that memory is carved from the
+     * same RAM the OS, GGUF page cache, and other processes use, so keep a
+     * large fixed headroom. On a discrete GPU only this process competes for
+     * VRAM, so reserve just what those transient allocations need -- matching
+     * the Q8->F16 cache reserve policy of max(4 GiB, 5% of total). */
+    int integrated = 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            integrated = prop.integrated;
+        } else {
+            (void)cudaGetLastError();
+        }
+    } else {
+        (void)cudaGetLastError();
+    }
+
+    if (integrated) {
+        return 16ull * 1024ull * 1024ull * 1024ull;
+    }
+
+    const uint64_t min_reserve = 4096ull * 1048576ull; /* 4 GiB */
+    const uint64_t pct_reserve = total / 20ull;        /* 5% */
+    return pct_reserve > min_reserve ? pct_reserve : min_reserve;
 }
 
 static int cuda_stream_resident_make_room(
