@@ -3149,10 +3149,47 @@ static void model_warm_weights(const ds4_model *m) {
     (void)posix_madvise((void *)(p + start), (size_t)(end - start), POSIX_MADV_WILLNEED);
 #endif
 
+    /*
+     * Faulting in tens of GiB takes the better part of a minute on a cold page
+     * cache, and without any output in the meantime that reads as a hang.
+     * Report progress while the walk runs: refresh in place on a terminal,
+     * and emit an occasional line when stderr is redirected so logs stay
+     * readable. The clock is only sampled every 16 MiB so the inner loop stays
+     * a tight page walk.
+     */
+    const uint64_t total = end - start;
+    const int warm_tty = isatty(STDERR_FILENO) != 0;
+    const double warm_interval = warm_tty ? 1.0 : 10.0;
+    double warm_next = t0 + warm_interval;
+    bool warm_reported = false;
+
+    uint64_t warm_pages = 0;
     for (uint64_t off = start; off < end; off += page) {
         checksum += p[off];
+        /* Count pages rather than testing the offset's alignment: the tensor
+         * data start is GGUF-aligned, not page-aligned, so an alignment test
+         * on the offset can never fire. */
+        if ((++warm_pages & 0xFFFu) == 0u) {
+            const double now = now_sec();
+            if (now >= warm_next) {
+                const uint64_t done = off - start;
+                const double secs = now - t0;
+                fprintf(stderr,
+                        "ds4: warming tensor pages: %.2f / %.2f GiB (%.0f%%, %.2f GiB/s)%s",
+                        (double)done / (1024.0 * 1024.0 * 1024.0),
+                        (double)total / (1024.0 * 1024.0 * 1024.0),
+                        100.0 * (double)done / (double)total,
+                        secs > 0.0 ?
+                            ((double)done / (1024.0 * 1024.0 * 1024.0)) / secs : 0.0,
+                        warm_tty ? "\r" : "\n");
+                fflush(stderr);
+                warm_next = now + warm_interval;
+                warm_reported = true;
+            }
+        }
     }
     checksum += p[end - 1];
+    if (warm_reported && warm_tty) fprintf(stderr, "\n");
 
     const double t1 = now_sec();
     fprintf(stderr, "ds4: warmed tensor pages in %.3fs (checksum=%llu)\n",
