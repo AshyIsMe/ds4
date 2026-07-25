@@ -140,6 +140,7 @@ void ds4_gpu_set_quality(bool quality);
 void ds4_gpu_set_tensor_matmul_suppressed(bool suppressed);
 void ds4_gpu_set_glm_model(bool enabled);
 void ds4_gpu_set_ssd_streaming(bool enabled);
+void ds4_gpu_set_ram_offload(bool enabled);
 void ds4_gpu_set_glm_streaming_prefill_full_layer(bool enabled);
 #ifdef __APPLE__
 void ds4_gpu_release_zero_prefix_prefill_mask_cache(void);

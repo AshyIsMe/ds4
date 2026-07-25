@@ -13002,6 +13002,19 @@ static server_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
+            if (c.engine.ram_offload) {
+                server_log(DS4_LOG_DEFAULT,
+                           "ds4-server: --ram-offload and --ssd-streaming are mutually exclusive");
+                exit(2);
+            }
+            c.engine.ssd_streaming = true;
+        } else if (!strcmp(arg, "--ram-offload")) {
+            if (c.engine.ssd_streaming) {
+                server_log(DS4_LOG_DEFAULT,
+                           "ds4-server: --ram-offload and --ssd-streaming are mutually exclusive");
+                exit(2);
+            }
+            c.engine.ram_offload = true;
             c.engine.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
             c.engine.ssd_streaming_cold = true;

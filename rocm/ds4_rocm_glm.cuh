@@ -2690,7 +2690,11 @@ static int glm_rocm_routed_moe_wrap(
         return 0;
     }
     tmp_bytes = gate_pair_bytes + down_bytes;
-    char *tmp = (char *)cuda_tmp_alloc(tmp_bytes, "glm moe scratch");
+    /* Must not come from cuda_tmp_alloc(): routed_moe_launch() carves its
+     * sorted-pair and expert-tile metadata out of that same shared slab and
+     * keeps it live for the whole launch, so the two would alias and the mid
+     * quantize would overwrite the tile metadata the down kernel reads. */
+    char *tmp = (char *)cuda_moe_tmp_alloc(tmp_bytes, "glm moe scratch");
     if (!tmp) return 0;
     ds4_gpu_tensor gate_tmp = {tmp, gate_bytes, 0};
     ds4_gpu_tensor up_tmp = {tmp + gate_bytes, gate_bytes, 0};

@@ -128,6 +128,8 @@ typedef struct {
 
 #include "rocm/ds4_rocm_glm.cuh"
 
+#include "rocm/ds4_rocm_laguna.cuh"
+
 #include "rocm/ds4_rocm_hc_output_launch.cuh"
 
 #include "rocm/ds4_rocm_current_api_compat.cuh"

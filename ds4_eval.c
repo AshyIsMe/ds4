@@ -1222,6 +1222,7 @@ typedef struct {
     bool warm_weights;
     bool quality;
     bool ssd_streaming;
+    bool ram_offload;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
     bool self_test_extractors;
@@ -1600,6 +1601,19 @@ static eval_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--quality")) {
             c.quality = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
+            if (c.ram_offload) {
+                fprintf(stderr,
+                        "ds4-eval: --ram-offload and --ssd-streaming are mutually exclusive\n");
+                exit(2);
+            }
+            c.ssd_streaming = true;
+        } else if (!strcmp(arg, "--ram-offload")) {
+            if (c.ssd_streaming) {
+                fprintf(stderr,
+                        "ds4-eval: --ram-offload and --ssd-streaming are mutually exclusive\n");
+                exit(2);
+            }
+            c.ram_offload = true;
             c.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
             c.ssd_streaming_cold = true;
@@ -4169,6 +4183,7 @@ int main(int argc, char **argv) {
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,
         .ssd_streaming = cfg.ssd_streaming,
+        .ram_offload = cfg.ram_offload,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,
         .ssd_streaming_full_layers_set = cfg.ssd_streaming_full_layers_set,
         .distributed = cfg.dist,

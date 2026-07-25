@@ -3638,6 +3638,10 @@ void ds4_gpu_set_ssd_streaming(bool enabled) {
     }
 }
 
+void ds4_gpu_set_ram_offload(bool enabled) {
+    (void)enabled;
+}
+
 void ds4_gpu_set_glm_streaming_prefill_full_layer(bool enabled) {
     g_glm_streaming_prefill_full_layer_runtime = enabled ? 1 : 0;
 }

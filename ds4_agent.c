@@ -685,6 +685,19 @@ static agent_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
+            if (c.engine.ram_offload) {
+                fprintf(stderr,
+                        "ds4-agent: --ram-offload and --ssd-streaming are mutually exclusive\n");
+                exit(2);
+            }
+            c.engine.ssd_streaming = true;
+        } else if (!strcmp(arg, "--ram-offload")) {
+            if (c.engine.ssd_streaming) {
+                fprintf(stderr,
+                        "ds4-agent: --ram-offload and --ssd-streaming are mutually exclusive\n");
+                exit(2);
+            }
+            c.engine.ram_offload = true;
             c.engine.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
             c.engine.ssd_streaming_cold = true;

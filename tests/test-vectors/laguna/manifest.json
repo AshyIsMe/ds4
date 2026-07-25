@@ -1,0 +1,44 @@
+{
+  "format": "ds4-laguna-metal-reference-v1",
+  "description": "Schema for deterministic artifacts emitted by tests/test_laguna_accuracy.",
+  "reference_backend": "Metal",
+  "candidate_backend": "ROCm",
+  "head_dim": 128,
+  "cases": [
+    {
+      "name": "norm_rope_global_48",
+      "max_absolute_tolerance": 0.0008,
+      "max_relative_tolerance": 0.0008
+    },
+    {
+      "name": "norm_rope_swa_72",
+      "max_absolute_tolerance": 0.0008,
+      "max_relative_tolerance": 0.0008
+    },
+    {
+      "name": "qk_norm_rope_combined",
+      "max_absolute_tolerance": 0.0008,
+      "max_relative_tolerance": 0.0008
+    },
+    {
+      "name": "decode_attention_48_8_ring",
+      "max_absolute_tolerance": 0.004,
+      "max_relative_tolerance": 0.004
+    },
+    {
+      "name": "decode_attention_72_8_ring",
+      "max_absolute_tolerance": 0.004,
+      "max_relative_tolerance": 0.004
+    },
+    {
+      "name": "prefill_attention_72_8_ring",
+      "max_absolute_tolerance": 0.004,
+      "max_relative_tolerance": 0.004
+    },
+    {
+      "name": "router_top10",
+      "max_absolute_tolerance": 0.00005,
+      "max_relative_tolerance": 0.00005
+    }
+  ]
+}

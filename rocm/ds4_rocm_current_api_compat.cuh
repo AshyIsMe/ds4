@@ -123,6 +123,40 @@ extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {
     g_routed_moe_selected_override_n = 0;
     g_stream_selected_cache.loaded = 0;
     g_stream_batch_selected_cache.loaded = 0;
+    if (g_ssd_streaming_mode) {
+        size_t free_b = 0;
+        size_t total_b = 0;
+        int device = 0;
+        cudaDeviceProp prop;
+        memset(&prop, 0, sizeof(prop));
+        const int have_device =
+            cudaGetDevice(&device) == cudaSuccess &&
+            cudaGetDeviceProperties(&prop, device) == cudaSuccess;
+        const int have_memory =
+            cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "streaming device: %s, VRAM total=%.2f GiB free=%.2f GiB "
+                "reserve=%.2f GiB, async_engines=%d, host_map=%s\n",
+                have_device ? prop.name : "unknown",
+                have_memory ? (double)total_b / 1073741824.0 : 0.0,
+                have_memory ? (double)free_b / 1073741824.0 : 0.0,
+                (double)cuda_stream_resident_free_reserve_bytes() /
+                    1073741824.0,
+                have_device ? prop.asyncEngineCount : 0,
+                have_device && prop.canMapHostMemory ? "yes" : "no");
+        if (!have_device || !have_memory) (void)cudaGetLastError();
+    }
+}
+
+extern "C" void ds4_gpu_set_ram_offload(bool enabled) {
+    g_ram_offload_mode = enabled ? 1 : 0;
+    if (g_ram_offload_mode) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "RAM offload enabled; routed weights use pinned staging "
+                "from the resident GGUF mapping\n");
+    }
 }
 
 extern "C" void ds4_gpu_set_glm_model(bool enabled) {

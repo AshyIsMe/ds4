@@ -27381,6 +27381,10 @@ extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {
     if (!g_ssd_streaming_mode) cuda_stream_selected_cache_release();
 }
 
+extern "C" void ds4_gpu_set_ram_offload(bool enabled) {
+    (void)enabled;
+}
+
 extern "C" void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {
     (void)experts;
 }

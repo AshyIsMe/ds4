@@ -176,17 +176,49 @@ file are not supported for GLM yet.
 Laguna S 2.1 support targets Poolside's official imatrix-quantized Q4_K_M GGUF.
 The current 63.56 GiB recipe uses Q4_K routed experts and Q8_0 signal-path
 weights. DwarfStar also accepts Poolside's earlier 70.01 GiB recipe with F16
-attention and mixed Q4_K/Q6_K experts. Laguna currently requires Metal and full
-model residency; SSD streaming, distributed inference, CUDA, ROCm, and the
-DFlash draft model are rejected explicitly. Both files fit comfortably on a
-96 or 128 GiB Mac. CLI, agent, and server use Laguna's native chat, interleaved
-reasoning, and tagged tool-call formats:
+attention and mixed Q4_K/Q6_K experts. Metal supports both recipes with full
+model residency. ROCm supports the current Q8/Q4 recipe and can page routed
+weights from a prefaulted GGUF mapping in system RAM (`--ram-offload`) or
+directly from the model file (`--ssd-streaming`). The legacy F16/Q6 recipe,
+distributed inference, CUDA, and the DFlash draft model remain unsupported for
+Laguna. CLI, agent, and server use Laguna's native chat, interleaved reasoning,
+and tagged tool-call formats:
 
 ```sh
 ./download_model.sh laguna-q4
 ./ds4 -m gguf/laguna-s-2.1-Q4_K_M.gguf -c 32768 -p "Explain this repository"
 ./ds4-agent -m gguf/laguna-s-2.1-Q4_K_M.gguf -c 32768
 ./ds4-server -m gguf/laguna-s-2.1-Q4_K_M.gguf -c 32768
+```
+
+For an RX 7900 XTX with 24 GiB VRAM and enough system RAM for the GGUF, build
+for `gfx1100` and use RAM offload:
+
+```sh
+make rocm-gfx1100
+./ds4 --rocm --ram-offload \
+  --prefill-chunk 4096 \
+  -m gguf/laguna-s-2.1-Q4_K_M.gguf \
+  -c 32768 \
+  -p "Explain this repository"
+```
+
+Use `--ssd-streaming` instead of `--ram-offload` when the GGUF should remain
+SSD-backed. The two source flags are mutually exclusive. Both use the same
+bounded VRAM expert cache; `--ssd-streaming-cache-experts NGB` can override its
+automatic budget.
+
+Laguna ROCm accuracy is checked against artifacts produced by the Metal
+backend. Generate them on a Mac, copy the output directory, then compare on the
+ROCm machine:
+
+```sh
+# M3/M4 Mac
+make test-laguna-metal-reference
+
+# RX 7900 machine, after copying out/laguna-metal-reference
+make test-laguna-rocm-accuracy \
+  DS4_LAGUNA_REFERENCE_DIR=out/laguna-metal-reference
 ```
 
 The shipped GGUF is configured for a 262144-token context. Laguna defaults to
@@ -202,6 +234,7 @@ make                  # macOS Metal
 make cuda-spark       # Linux CUDA, DGX Spark / GB10
 make cuda-generic     # Linux CUDA, other local CUDA GPUs
 make strix-halo       # Linux ROCm, AMD Strix Halo
+make rocm-gfx1100     # Linux ROCm, AMD RDNA3 discrete GPUs
 make cpu              # CPU-only diagnostics build
 ```
 

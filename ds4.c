@@ -3159,6 +3159,44 @@ static void model_warm_weights(const ds4_model *m) {
             t1 - t0, (unsigned long long)checksum);
 }
 
+#ifdef DS4_ROCM_BUILD
+static uint64_t ds4_available_host_memory_bytes(void) {
+#if defined(__linux__)
+    /*
+     * MemAvailable includes reclaimable cache and is a better admission
+     * signal for a large prefaulted mmap than _SC_AVPHYS_PAGES alone.
+     */
+    FILE *fp = fopen("/proc/meminfo", "r");
+    if (fp) {
+        uint64_t available = 0;
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "MemAvailable:", 13) != 0) continue;
+            char *value = line + 13;
+            while (*value && isspace((unsigned char)*value)) value++;
+            errno = 0;
+            char *end = NULL;
+            const unsigned long long kib = strtoull(value, &end, 10);
+            if (end != value && errno == 0 &&
+                kib <= UINT64_MAX / 1024ull) {
+                available = (uint64_t)kib * 1024ull;
+            }
+            break;
+        }
+        fclose(fp);
+        if (available != 0) return available;
+    }
+#endif
+    const long page_size = sysconf(_SC_PAGESIZE);
+    const long avail_pages = sysconf(_SC_AVPHYS_PAGES);
+    if (page_size <= 0 || avail_pages <= 0 ||
+        (uint64_t)avail_pages > UINT64_MAX / (uint64_t)page_size) {
+        return 0;
+    }
+    return (uint64_t)avail_pages * (uint64_t)page_size;
+}
+#endif
+
 /* =========================================================================
  * Scalar Conversion and Quantized Tensor Kernels.
  * =========================================================================
@@ -35274,7 +35312,9 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LAGUNA) {
             const uint64_t kv_row_bytes =
                 2ull * DS4_N_HEAD_KV * DS4_N_HEAD_DIM * sizeof(uint16_t);
-            m.prefill_cap = 1;
+            m.prefill_cap = prefill_chunk != 0u ? prefill_chunk : 16384u;
+            if (m.prefill_cap > ctx) m.prefill_cap = ctx;
+            if (m.prefill_cap == 0u) m.prefill_cap = 1u;
             m.raw_cap = ctx;
             m.comp_cap = ctx < DS4_N_SWA ? ctx : DS4_N_SWA;
             for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
@@ -35291,16 +35331,24 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
                 (uint64_t)DS4_N_EXPERT_USED * DS4_N_FF_EXP ?
                 DS4_N_FF_DENSE :
                 (uint64_t)DS4_N_EXPERT_USED * DS4_N_FF_EXP;
-            uint64_t scratch_f32 = 9ull * DS4_N_EMBD +
+            const uint64_t row_f32 = 8ull * DS4_N_EMBD +
                                    2ull * q_dim +
                                    2ull * kv_dim +
                                    DS4_N_HEAD +
                                    3ull * ffn_max +
                                    (uint64_t)DS4_N_EXPERT_USED * DS4_N_FF_EXP +
                                    2ull * DS4_N_EXPERT +
-                                   2ull * DS4_N_EXPERT_USED +
-                                   DS4_N_VOCAB;
-            m.scratch_bytes = scratch_f32 * sizeof(float);
+                                   2ull * DS4_N_EXPERT_USED;
+            const uint64_t row_other =
+                sizeof(uint32_t) +
+                2ull * kv_dim * sizeof(uint16_t);
+            const uint64_t fixed =
+                sizeof(int32_t) + sizeof(float) +
+                (uint64_t)DS4_N_EMBD * sizeof(float) +
+                (uint64_t)DS4_N_VOCAB * sizeof(float);
+            m.scratch_bytes =
+                (row_f32 * sizeof(float) + row_other) * m.prefill_cap +
+                fixed;
             m.total_bytes = m.raw_bytes + m.scratch_bytes;
             return m;
         }
@@ -35771,6 +35819,7 @@ struct ds4_engine {
     bool cuda_tensor_parallel;
     bool glm_tp_token_prefill;
     bool ssd_streaming;
+    bool ram_offload;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
     ds4_distributed_options distributed;
@@ -47281,6 +47330,7 @@ typedef struct {
     uint32_t prefill_cap;
     uint64_t scratch_bytes;
     uint64_t kv_bytes;
+    bool ssd_streaming;
 
     ds4_gpu_tensor *tokens;
     ds4_gpu_tensor *cur;
@@ -47360,14 +47410,21 @@ static void laguna_graph_free(ds4_laguna_gpu_graph *g) {
     memset(g, 0, sizeof(*g));
 }
 
-static bool laguna_graph_alloc(ds4_laguna_gpu_graph *g, uint32_t ctx_size) {
+static bool laguna_graph_alloc(
+        ds4_laguna_gpu_graph *g,
+        uint32_t              ctx_size,
+        uint32_t              prefill_chunk,
+        bool                  ssd_streaming) {
     if (!g || ctx_size == 0 || ctx_size > DS4_CONTEXT_LENGTH ||
         DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_LAGUNA) {
         return false;
     }
     memset(g, 0, sizeof(*g));
     g->ctx_size = ctx_size;
-    g->prefill_cap = ctx_size < 16384u ? ctx_size : 16384u;
+    g->ssd_streaming = ssd_streaming;
+    g->prefill_cap = prefill_chunk != 0u ? prefill_chunk : 16384u;
+    if (g->prefill_cap > ctx_size) g->prefill_cap = ctx_size;
+    if (g->prefill_cap == 0u) g->prefill_cap = 1u;
 
     const uint64_t f32 = sizeof(float);
     const uint64_t rows = g->prefill_cap;
@@ -47443,7 +47500,7 @@ static bool laguna_graph_alloc(ds4_laguna_gpu_graph *g, uint32_t ctx_size) {
     }
 
     fprintf(stderr,
-            "ds4: Laguna Metal graph: ctx=%u, prefill=%u, KV %.2f GiB, scratch %.2f MiB\n",
+            "ds4: Laguna GPU graph: ctx=%u, prefill=%u, KV %.2f GiB, scratch %.2f MiB\n",
             ctx_size,
             g->prefill_cap,
             (double)g->kv_bytes / 1073741824.0,
@@ -47451,7 +47508,7 @@ static bool laguna_graph_alloc(ds4_laguna_gpu_graph *g, uint32_t ctx_size) {
     return true;
 
 fail:
-    fprintf(stderr, "ds4: failed to allocate Laguna Metal graph\n");
+    fprintf(stderr, "ds4: failed to allocate Laguna GPU graph\n");
     laguna_graph_free(g);
     return false;
 }
@@ -47492,6 +47549,99 @@ static bool laguna_graph_matmul(
                                        weight->dim[1],
                                        x,
                                        n_tokens) != 0;
+}
+
+/* True when decode does not map this layer's routed experts and must stream
+ * only the selected ones.
+ *
+ * This is the exact complement of the condition in
+ * model_map_span_vec_include_layer_decode(): when that function includes the
+ * expert tensors in the decode spans the full table is resident and the
+ * routed MoE can index it directly, and when it does not the compact
+ * selected-expert cache is the only way those weights reach the GPU. The two
+ * must agree, so keep them in sync. */
+static DS4_MAYBE_UNUSED bool laguna_decode_experts_are_streamed(
+        const ds4_weights       *w,
+        const ds4_layer_weights *l,
+        uint32_t                 il) {
+#ifndef DS4_ROCM_BUILD
+    /* Phase 6 decode streaming is implemented for the ROCm backend. Metal is
+     * the accuracy reference and CUDA drives routed experts through its own
+     * orchestration, so neither should be diverted through this path. */
+    (void)w;
+    (void)l;
+    (void)il;
+    return false;
+#else
+    if (!w || !l) return false;
+    if (!weights_streaming_layer_experts_uniform(w, il)) return false;
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA &&
+        !glm_stream_decode_experts_are_streamed(w, l, il)) {
+        return false;
+    }
+    return !glm_stream_resident_decode_layer_enabled(l, il);
+#endif
+}
+
+/* Phase 6 decode streaming: read back the router's choice for this token and
+ * start the asynchronous loads for any experts that are not already cached.
+ *
+ * Returns with the transfers in flight. The routed MoE launch waits on the
+ * cache entries it actually needs, so the caller can queue unrelated GPU work
+ * (the shared expert) between this call and the routed dispatch. */
+static DS4_MAYBE_UNUSED bool laguna_graph_decode_selected_load(
+        const ds4_model         *model,
+        const ds4_layer_weights *l,
+        uint32_t                 il,
+        uint64_t                 gate_expert_bytes,
+        uint64_t                 down_expert_bytes,
+        const ds4_gpu_tensor    *router_selected,
+        uint64_t                 selected_event) {
+#ifndef DS4_NO_GPU
+    if (!model || !l || !router_selected ||
+        DS4_N_EXPERT == 0 ||
+        DS4_N_EXPERT_USED == 0 ||
+        DS4_N_EXPERT_USED > DS4_MAX_EXPERT_USED) {
+        return false;
+    }
+    if (selected_event != 0 &&
+        ds4_gpu_commit_and_wait_selected_readback(
+                selected_event, "laguna selected-id readback") == 0) {
+        return false;
+    }
+
+    int32_t selected_ids[DS4_MAX_EXPERT_USED] = {0};
+    if (ds4_gpu_tensor_read(router_selected,
+                            0,
+                            selected_ids,
+                            (uint64_t)DS4_N_EXPERT_USED *
+                                sizeof(selected_ids[0])) == 0) {
+        return false;
+    }
+    /* The routed MoE launch matches this against the ids the cache was filled
+     * with; without it the compact selected path refuses to run. */
+    if (ds4_gpu_routed_moe_set_selected_override(selected_ids,
+                                                 DS4_N_EXPERT_USED) == 0) {
+        return false;
+    }
+    const ds4_gpu_stream_expert_table table =
+        graph_stream_expert_table_make(model,
+                                       l,
+                                       il,
+                                       gate_expert_bytes,
+                                       down_expert_bytes);
+    return ds4_gpu_stream_expert_cache_begin_selected_load(
+                &table, selected_ids, DS4_N_EXPERT_USED) != 0;
+#else
+    (void)model;
+    (void)l;
+    (void)il;
+    (void)gate_expert_bytes;
+    (void)down_expert_bytes;
+    (void)router_selected;
+    (void)selected_event;
+    return false;
+#endif
 }
 
 static bool laguna_graph_forward_token(
@@ -47538,13 +47688,18 @@ static bool laguna_graph_forward_token(
         const uint32_t rope_ctx = is_swa ?
             (uint32_t)DS4_CONTEXT_LENGTH : (uint32_t)DS4_ROPE_ORIG_CTX;
 
-        ok = ds4_gpu_rms_norm_weight_tensor(g->attn_norm,
-                                             g->cur,
-                                             model->map,
-                                             model->size,
-                                             l->attn_norm->abs_offset,
-                                             DS4_N_EMBD,
-                                             DS4_RMS_EPS) != 0;
+        if (g->ssd_streaming) {
+            ok = metal_graph_stream_map_layer_decode(model, weights, il);
+        }
+        if (ok) {
+            ok = ds4_gpu_rms_norm_weight_tensor(g->attn_norm,
+                                                g->cur,
+                                                model->map,
+                                                model->size,
+                                                l->attn_norm->abs_offset,
+                                                DS4_N_EMBD,
+                                                DS4_RMS_EPS) != 0;
+        }
         if (ok) {
             if (l->attn_q->type == DS4_TENSOR_F16) {
                 ok = ds4_gpu_laguna_qkvg_f16_tensor(
@@ -47774,7 +47929,58 @@ static bool laguna_graph_forward_token(
             /* The legacy recipe can co-dispatch routed and shared Q4 work.
              * Revised layouts keep one routed quantization but make the
              * shared expert Q8, so each uses its native fast kernel family. */
-            if (ok && l->ffn_gate_shexp->type == DS4_TENSOR_Q4_K) {
+            const bool shared_is_q4 =
+                l->ffn_gate_shexp->type == DS4_TENSOR_Q4_K;
+            /* Phase 6 decode streaming. The fused Q4 path computes the routed
+             * and shared halves in one dispatch, so there is no independent
+             * shared-expert work to hide the transfers behind; it still needs
+             * the selected experts staged, just without the overlap. */
+            const bool stream_selected =
+                ok &&
+                g->ssd_streaming &&
+                laguna_decode_experts_are_streamed(weights, l, il);
+            const bool overlap_shared =
+                stream_selected && !shared_is_q4 &&
+                getenv("DS4_LAGUNA_NO_MOE_OVERLAP") == NULL;
+
+            uint64_t selected_event = 0;
+            if (stream_selected) {
+                ok = ds4_gpu_signal_selected_readback_ready(&selected_event) != 0;
+            }
+            if (ok && stream_selected) {
+                ok = laguna_graph_decode_selected_load(model,
+                                                       l,
+                                                       il,
+                                                       gate_expert_bytes,
+                                                       down_expert_bytes,
+                                                       g->router_selected,
+                                                       selected_event);
+            }
+            /* Expert transfers are now in flight. Queue the shared expert so
+             * it runs against them, then let the routed dispatch wait only on
+             * the cache entries it needs. */
+            bool shared_done = false;
+            if (ok && overlap_shared) {
+                ok = ds4_gpu_shared_mid_swiglu_q8_0_tensor(
+                        g->ffn_mid,
+                        model->map,
+                        model->size,
+                        l->ffn_gate_shexp->abs_offset,
+                        l->ffn_up_shexp->abs_offset,
+                        DS4_N_EMBD,
+                        DS4_N_FF_SHARED,
+                        g->ffn_norm,
+                        0.0f) != 0;
+                if (ok) {
+                    ok = laguna_graph_matmul(g->shared_out,
+                                             model,
+                                             l->ffn_down_shexp,
+                                             g->ffn_mid,
+                                             1);
+                }
+                shared_done = ok;
+            }
+            if (ok && shared_is_q4) {
                 ok = ds4_gpu_laguna_routed_shared_moe_one_tensor(
                         g->ffn_out,
                         g->routed_mid,
@@ -47822,7 +48028,7 @@ static bool laguna_graph_forward_token(
                         il,
                         g->ffn_norm,
                         true) != 0;
-                if (ok) {
+                if (ok && !shared_done) {
                     ok = ds4_gpu_shared_mid_swiglu_q8_0_tensor(
                             g->ffn_mid,
                             model->map,
@@ -47834,7 +48040,7 @@ static bool laguna_graph_forward_token(
                             g->ffn_norm,
                             0.0f) != 0;
                 }
-                if (ok) {
+                if (ok && !shared_done) {
                     ok = laguna_graph_matmul(g->shared_out,
                                              model,
                                              l->ffn_down_shexp,
@@ -47858,6 +48064,9 @@ static bool laguna_graph_forward_token(
         }
     }
 
+    if (ok && logits_out && g->ssd_streaming) {
+        ok = metal_graph_stream_map_output(model, weights);
+    }
     if (ok && logits_out) {
         ok = ds4_gpu_rms_norm_weight_tensor(g->output_norm,
                                              g->cur,
@@ -47988,16 +48197,27 @@ static bool laguna_graph_forward_batch(
         const uint32_t rope_ctx = is_swa ?
             (uint32_t)DS4_CONTEXT_LENGTH : (uint32_t)DS4_ROPE_ORIG_CTX;
 
-        failed_stage = "attention norm";
-        ok = ds4_gpu_rms_norm_weight_rows_tensor(
-                g->attn_norm,
-                g->cur,
-                model->map,
-                model->size,
-                l->attn_norm->abs_offset,
-                DS4_N_EMBD,
-                n_tokens,
-                DS4_RMS_EPS) != 0;
+        if (g->ssd_streaming) {
+            failed_stage = "streaming layer map";
+            /*
+             * The current ROCm Q4 batch path consumes one complete routed
+             * layer.  The bounded model-range cache supplies that layer while
+             * decode continues to use the selected-expert LRU.
+             */
+            ok = metal_graph_stream_map_layer(model, weights, il);
+        }
+        if (ok) {
+            failed_stage = "attention norm";
+            ok = ds4_gpu_rms_norm_weight_rows_tensor(
+                    g->attn_norm,
+                    g->cur,
+                    model->map,
+                    model->size,
+                    l->attn_norm->abs_offset,
+                    DS4_N_EMBD,
+                    n_tokens,
+                    DS4_RMS_EPS) != 0;
+        }
         if (ok) {
             failed_stage = "Q projection";
             ok = laguna_graph_matmul(g->q,
@@ -48303,6 +48523,9 @@ static bool laguna_graph_forward_batch(
     }
 
     ds4_gpu_tensor *last = NULL;
+    if (ok && logits_out && g->ssd_streaming) {
+        ok = metal_graph_stream_map_output(model, weights);
+    }
     if (ok && logits_out) {
         last = ds4_gpu_tensor_view(
                 g->cur,
@@ -48355,6 +48578,8 @@ static int generate_laguna_metal_argmax(
         const token_vec   *prompt,
         int                n_predict,
         int                ctx_size,
+        bool               ssd_streaming,
+        uint32_t           prefill_chunk,
         ds4_token_emit_fn  emit,
         ds4_generation_done_fn done,
         void              *emit_ud,
@@ -48365,7 +48590,12 @@ static int generate_laguna_metal_argmax(
         return 1;
     }
     ds4_laguna_gpu_graph g;
-    if (!laguna_graph_alloc(&g, (uint32_t)ctx_size)) return 1;
+    if (!laguna_graph_alloc(&g,
+                            (uint32_t)ctx_size,
+                            prefill_chunk,
+                            ssd_streaming)) {
+        return 1;
+    }
     float *logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(float));
     bool ok = true;
     const double prefill_t0 = now_sec();
@@ -48494,6 +48724,8 @@ static int generate_metal_graph_raw_swa(
                                             prompt,
                                             n_predict,
                                             ctx_size,
+                                            ssd_streaming,
+                                            prefill_chunk,
                                             emit,
                                             done,
                                             emit_ud,
@@ -55506,6 +55738,7 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e) {
 
 #ifdef DS4_ROCM_BUILD
     uint64_t glm_rocm_guard_cap_bytes = 0;
+    uint64_t laguna_rocm_guard_cap_bytes = 0;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA &&
         e->backend == DS4_BACKEND_CUDA) {
         const int requested_ctx = e->placement_ctx_hint > 0 ?
@@ -55565,6 +55798,42 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e) {
                 (uint64_t)cache_experts * per_expert_bytes;
         }
     }
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LAGUNA &&
+        e->backend == DS4_BACKEND_CUDA) {
+        const int requested_ctx =
+            e->placement_ctx_hint > 0 ? e->placement_ctx_hint : 4096;
+        const ds4_context_memory graph_mem =
+            ds4_context_memory_estimate_with_prefill_mode(
+                    e->backend,
+                    requested_ctx,
+                    e->prefill_chunk,
+                    true);
+        const uint64_t reserve =
+            4ull * 1024ull * 1024ull * 1024ull;
+        uint64_t fixed = ds4_add_sat_u64(non_routed_bytes,
+                                         graph_mem.total_bytes);
+        fixed = ds4_add_sat_u64(fixed, reserve);
+        if (recommended > fixed) {
+            laguna_rocm_guard_cap_bytes = recommended - fixed;
+        }
+        if (laguna_rocm_guard_cap_bytes < per_expert_bytes) {
+            fprintf(stderr,
+                    "ds4: Laguna ROCm auto cache has no room after static "
+                    "weights, graph/KV, and the 4 GiB runtime reserve\n");
+            return false;
+        }
+        if (effective_cache_bytes > laguna_rocm_guard_cap_bytes) {
+            uint64_t capped_experts =
+                laguna_rocm_guard_cap_bytes / per_expert_bytes;
+            if (capped_experts > max_model_experts) {
+                capped_experts = max_model_experts;
+            }
+            cache_experts = capped_experts > UINT32_MAX ?
+                UINT32_MAX : (uint32_t)capped_experts;
+            effective_cache_bytes =
+                (uint64_t)cache_experts * per_expert_bytes;
+        }
+    }
 #endif
 
     e->ssd_streaming_cache_experts = cache_experts;
@@ -55613,6 +55882,16 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e) {
                 "guard for ctx=%d\n",
                 (double)effective_cache_bytes / 1073741824.0,
                 e->placement_ctx_hint > 0 ? e->placement_ctx_hint : 4096);
+    }
+    if (laguna_rocm_guard_cap_bytes != 0 &&
+        plan.effective_cache_bytes != effective_cache_bytes) {
+        fprintf(stderr,
+                "ds4:   Laguna ROCm expert budget capped to %.2f GiB after "
+                "static weights, graph/KV, and 4 GiB runtime reserve "
+                "(ctx=%d, prefill=%u)\n",
+                (double)effective_cache_bytes / 1073741824.0,
+                e->placement_ctx_hint > 0 ? e->placement_ctx_hint : 4096,
+                e->prefill_chunk);
     }
 #endif
     if (plan.model_target_bytes <= non_routed_bytes) {
@@ -57366,6 +57645,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->cuda_tensor_parallel = opt->cuda_tensor_parallel;
     e->glm_tp_token_prefill = opt->tp.glm_token_prefill;
     e->ssd_streaming = opt->ssd_streaming;
+    e->ram_offload = opt->ram_offload;
     e->ssd_streaming_cold = opt->ssd_streaming_cold;
     e->ssd_streaming_full_layers_set = opt->ssd_streaming_full_layers_set;
     e->distributed = opt->distributed;
@@ -57373,6 +57653,13 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->prefill_chunk =
         ds4_effective_prefill_chunk(opt->cuda_tensor_parallel,
                                     opt->prefill_chunk);
+#ifdef DS4_ROCM_BUILD
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LAGUNA &&
+        e->backend == DS4_BACKEND_CUDA &&
+        e->prefill_chunk == 0u) {
+        e->prefill_chunk = 4096u;
+    }
+#endif
     e->ssd_streaming_cache_experts = opt->ssd_streaming_cache_experts;
     e->ssd_streaming_cache_bytes = opt->ssd_streaming_cache_bytes;
     e->ssd_streaming_full_layers = opt->ssd_streaming_full_layers;
@@ -57447,7 +57734,43 @@ static int ds4_engine_open_internal(ds4_engine **out,
     const bool graph_backend = ds4_backend_uses_graph(opt->backend);
     if (graph_backend) ds4_linux_graph_backend_set_oom_score(opt->backend);
     model_open(&e->model, opt->model_path, graph_backend, !opt->inspect_only);
-    if (opt->warm_weights) model_warm_weights(&e->model);
+    if (e->ram_offload) {
+#ifdef DS4_ROCM_BUILD
+        if (e->backend != DS4_BACKEND_CUDA) {
+            fprintf(stderr, "ds4: --ram-offload requires the ROCm backend\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        const uint64_t available = ds4_available_host_memory_bytes();
+        const uint64_t host_reserve = 16ull * 1024ull * 1024ull * 1024ull;
+        if (available != 0 &&
+            (available <= host_reserve ||
+             e->model.size > available - host_reserve)) {
+            fprintf(stderr,
+                    "ds4: --ram-offload needs the %.2f GiB GGUF plus 16 GiB "
+                    "of host headroom, but only %.2f GiB is currently available\n",
+                    (double)e->model.size / 1073741824.0,
+                    (double)available / 1073741824.0);
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+        fprintf(stderr,
+                "ds4: ROCm RAM offload: prefaulting %.2f GiB GGUF mapping "
+                "(available host memory %.2f GiB)\n",
+                (double)e->model.size / 1073741824.0,
+                (double)available / 1073741824.0);
+        model_warm_weights(&e->model);
+#else
+        fprintf(stderr, "ds4: --ram-offload requires a ROCm build\n");
+        ds4_engine_close(e);
+        *out = NULL;
+        return 1;
+#endif
+    } else if (opt->warm_weights) {
+        model_warm_weights(&e->model);
+    }
     config_validate_model(&e->model);
     if (e->cuda_tensor_parallel &&
         DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4) {
@@ -57509,16 +57832,60 @@ static int ds4_engine_open_internal(ds4_engine **out,
             *out = e;
             return 0;
         }
-        if (e->backend != DS4_BACKEND_METAL) {
+        bool laguna_backend_supported = e->backend == DS4_BACKEND_METAL;
+#ifdef DS4_ROCM_BUILD
+        if (e->backend == DS4_BACKEND_CUDA) {
+            laguna_backend_supported = true;
+        }
+#endif
+        if (!laguna_backend_supported) {
             fprintf(stderr,
-                    "ds4: Laguna S 2.1 inference currently requires --metal\n");
+                    "ds4: Laguna S 2.1 inference requires --metal or --rocm\n");
             ds4_engine_close(e);
             *out = NULL;
             return 1;
         }
-        if (e->ssd_streaming) {
+#ifdef DS4_ROCM_BUILD
+        if (e->backend == DS4_BACKEND_CUDA) {
+            const ds4_layer_weights *sparse =
+                DS4_N_LAYER > DS4_N_LEADING_DENSE ?
+                    &e->weights.layer[DS4_N_LEADING_DENSE] : NULL;
+            const bool revised_layout =
+                sparse &&
+                sparse->attn_q && sparse->attn_q->type == DS4_TENSOR_Q8_0 &&
+                sparse->attn_k && sparse->attn_k->type == DS4_TENSOR_Q8_0 &&
+                sparse->attn_v && sparse->attn_v->type == DS4_TENSOR_Q8_0 &&
+                sparse->attn_gate &&
+                    sparse->attn_gate->type == DS4_TENSOR_Q8_0 &&
+                sparse->attn_output &&
+                    sparse->attn_output->type == DS4_TENSOR_Q8_0 &&
+                sparse->ffn_gate_exps &&
+                    sparse->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
+                sparse->ffn_up_exps &&
+                    sparse->ffn_up_exps->type == DS4_TENSOR_Q4_K &&
+                sparse->ffn_down_exps &&
+                    sparse->ffn_down_exps->type == DS4_TENSOR_Q4_K &&
+                sparse->ffn_gate_shexp &&
+                    sparse->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 &&
+                sparse->ffn_up_shexp &&
+                    sparse->ffn_up_shexp->type == DS4_TENSOR_Q8_0 &&
+                sparse->ffn_down_shexp &&
+                    sparse->ffn_down_shexp->type == DS4_TENSOR_Q8_0;
+            if (!revised_layout) {
+                fprintf(stderr,
+                        "ds4: Laguna ROCm currently supports the revised "
+                        "Q8/Q4 model recipe; legacy F16/Q6 support is not "
+                        "implemented yet\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+        }
+#endif
+        if (e->ssd_streaming && e->backend == DS4_BACKEND_METAL) {
             fprintf(stderr,
-                    "ds4: --ssd-streaming is not implemented for Laguna S 2.1 yet\n");
+                    "ds4: Laguna weight streaming is currently implemented "
+                    "only for the ROCm backend\n");
             ds4_engine_close(e);
             *out = NULL;
             return 1;
@@ -57537,13 +57904,12 @@ static int ds4_engine_open_internal(ds4_engine **out,
             opt->directional_steering_attn != 0.0f ||
             opt->directional_steering_ffn != 0.0f ||
             e->power_percent < 100 ||
-            opt->prefill_chunk != 0 ||
             (opt->mtp_path && opt->mtp_path[0]) ||
             opt->dspark || opt->glm_mtp || opt->first_token_test) {
             fprintf(stderr,
-                    "ds4: Laguna S 2.1 currently supports the standard Metal "
-                    "generation path only (no steering, power cap, custom "
-                    "prefill chunk, MTP/DSpark, or first-token diagnostic)\n");
+                    "ds4: Laguna S 2.1 currently supports the standard GPU "
+                    "generation path only (no steering, power cap, "
+                    "MTP/DSpark, or first-token diagnostic)\n");
             ds4_engine_close(e);
             *out = NULL;
             return 1;
@@ -57897,6 +58263,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
         ds4_gpu_set_quality(e->quality);
         ds4_gpu_set_glm_model(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA);
         ds4_gpu_set_ssd_streaming(e->ssd_streaming);
+        ds4_gpu_set_ram_offload(e->ram_offload);
         if (!ds4_engine_configure_streaming_auto_cache(e)) {
             ds4_engine_close(e);
             *out = NULL;
@@ -58732,12 +59099,15 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     s->engine = e;
     s->ctx_size = ctx_size;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LAGUNA) {
-        if (!laguna_graph_alloc(&s->laguna_graph, (uint32_t)ctx_size)) {
+        if (!laguna_graph_alloc(&s->laguna_graph,
+                                (uint32_t)ctx_size,
+                                e->prefill_chunk,
+                                e->ssd_streaming)) {
             free(s);
             return 1;
         }
         s->laguna_graph_ready = true;
-        s->prefill_cap = (uint32_t)ctx_size;
+        s->prefill_cap = s->laguna_graph.prefill_cap;
         s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
         s->sample_probs =
             xmalloc((size_t)DS4_N_VOCAB * sizeof(s->sample_probs[0]));

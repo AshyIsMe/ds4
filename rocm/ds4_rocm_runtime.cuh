@@ -10,6 +10,7 @@ static uint64_t g_model_direct_align = 1;
 static uint64_t g_model_file_size;
 static int g_model_cache_full;
 static int g_ssd_streaming_mode;
+static int g_ram_offload_mode;
 static cudaStream_t g_model_upload_stream;
 static cudaStream_t g_stream_selected_upload_stream;
 static cudaStream_t g_selected_readback_stream;
@@ -25,7 +26,9 @@ static int g_quality_mode;
 enum {
     DS4_ROCM_N_EXPERT = 256u,
     DS4_ROCM_MAX_N_EXPERT = 384u,
-    DS4_ROCM_N_EXPERT_USED = 8u,
+    /* Laguna selects ten experts; GLM uses eight.  Size shared fixed-capacity
+     * buffers for the larger supported routing width. */
+    DS4_ROCM_N_EXPERT_USED = 10u,
     DS4_ROCM_STREAM_READ_WORKERS = DS4_ROCM_N_EXPERT_USED * 3u,
     DS4_ROCM_STREAM_READ_DEFAULT_WORKERS = 16u,
     DS4_ROCM_STREAM_READ_MAX_JOBS = DS4_ROCM_MAX_N_EXPERT * 3u,
@@ -245,6 +248,13 @@ struct cuda_stream_cache_stats {
     uint64_t evict_bytes;
     uint64_t max_resident_count;
     uint64_t max_resident_bytes;
+    /* Phase 6 transfer accounting. See g_stream_load_start_sec. */
+    uint64_t alloc_failures;
+    uint64_t ram_copy_bytes;
+    uint64_t ssd_read_bytes;
+    uint64_t upload_bytes;
+    double   load_stall_sec;
+    double   load_inflight_sec;
 };
 
 struct cuda_stream_cache_layer_stats {
@@ -277,6 +287,12 @@ static int g_model_load_progress_started;
 static int g_model_load_progress_tty;
 static void *g_cuda_tmp;
 static uint64_t g_cuda_tmp_bytes;
+static void *g_cuda_moe_tmp;
+static uint64_t g_cuda_moe_tmp_bytes;
+/* Wall time at which the current streaming read batch was handed to the read
+ * pool, or 0 when nothing is outstanding. Used to separate time transfers were
+ * merely in flight from time a caller actually stalled on them. */
+static double g_stream_load_start_sec;
 static void *g_model_stage_raw[4];
 static void *g_model_stage[4];
 static cudaEvent_t g_model_stage_event[4];
@@ -427,7 +443,10 @@ static void cuda_stream_cache_stats_print(const char *label) {
             "batch calls=%llu unique=%llu hits=%llu misses=%llu; "
             "seed calls=%llu unique=%llu; "
             "full-layer loads=%llu bytes=%.2f GiB resident-flushes=%llu; "
-            "allocs=%llu alloc=%.2f GiB evictions=%llu evicted=%.2f GiB; "
+            "allocs=%llu alloc=%.2f GiB evictions=%llu evicted=%.2f GiB "
+            "alloc-failures=%llu; "
+            "ram-copied=%.2f GiB ssd-read=%.2f GiB uploaded=%.2f GiB; "
+            "load in-flight=%.3f s stalled=%.3f s overlapped=%.3f s (%.0f%%); "
             "resident current=%zu/%.2f GiB max=%llu/%.2f GiB budget=%u\n",
             label ? label : "",
             (unsigned long long)g_stream_cache_stats.selected_calls,
@@ -447,6 +466,18 @@ static void cuda_stream_cache_stats_print(const char *label) {
             (double)g_stream_cache_stats.alloc_bytes / 1073741824.0,
             (unsigned long long)g_stream_cache_stats.evictions,
             (double)g_stream_cache_stats.evict_bytes / 1073741824.0,
+            (unsigned long long)g_stream_cache_stats.alloc_failures,
+            (double)g_stream_cache_stats.ram_copy_bytes / 1073741824.0,
+            (double)g_stream_cache_stats.ssd_read_bytes / 1073741824.0,
+            (double)g_stream_cache_stats.upload_bytes / 1073741824.0,
+            g_stream_cache_stats.load_inflight_sec,
+            g_stream_cache_stats.load_stall_sec,
+            g_stream_cache_stats.load_inflight_sec -
+                g_stream_cache_stats.load_stall_sec,
+            g_stream_cache_stats.load_inflight_sec > 0.0 ?
+                100.0 * (g_stream_cache_stats.load_inflight_sec -
+                         g_stream_cache_stats.load_stall_sec) /
+                    g_stream_cache_stats.load_inflight_sec : 0.0,
             g_stream_resident_experts.size(),
             (double)g_stream_resident_bytes / 1073741824.0,
             (unsigned long long)g_stream_cache_stats.max_resident_count,
@@ -582,6 +613,35 @@ static void *cuda_tmp_alloc(uint64_t bytes, const char *what) {
     g_cuda_tmp = ptr;
     g_cuda_tmp_bytes = bytes;
     return g_cuda_tmp;
+}
+
+/* Scratch slab that is independent of g_cuda_tmp.
+ *
+ * routed_moe_launch() carves its own sorted-pair and expert-tile metadata out
+ * of the shared g_cuda_tmp slab, and that metadata stays live for the whole
+ * launch. A caller that also needs scratch across the same launch therefore
+ * cannot use cuda_tmp_alloc(): both would receive the same base pointer and
+ * the later writer would silently destroy the other's data. The Laguna routed
+ * MoE wrapper is exactly that case, so it allocates here instead. */
+static void *cuda_moe_tmp_alloc(uint64_t bytes, const char *what) {
+    if (bytes == 0) return NULL;
+    if (g_cuda_moe_tmp_bytes >= bytes) return g_cuda_moe_tmp;
+    if (g_cuda_moe_tmp) {
+        (void)cudaFree(g_cuda_moe_tmp);
+        g_cuda_moe_tmp = NULL;
+        g_cuda_moe_tmp_bytes = 0;
+    }
+    void *ptr = NULL;
+    cudaError_t err = cudaMalloc(&ptr, (size_t)bytes);
+    if (err != cudaSuccess) {
+        fprintf(stderr, DS4_GPU_LOG_PREFIX "moe temp alloc failed for %s (%.2f MiB): %s\n",
+                what ? what : "scratch", (double)bytes / 1048576.0, cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        return NULL;
+    }
+    g_cuda_moe_tmp = ptr;
+    g_cuda_moe_tmp_bytes = bytes;
+    return g_cuda_moe_tmp;
 }
 
 static int cuda_attention_score_buffer_fits(uint32_t n_comp) {
@@ -1497,25 +1557,54 @@ static int cuda_stream_resident_evict_one(
 
 static uint64_t cuda_stream_resident_free_reserve_bytes(void) {
     /*
-     * Headroom kept free on the (unified-memory) device while growing the
-     * expert cache.  It must cover decode scratch and transient graph buffers
-     * but every reserved GiB is a GiB not spent caching experts, so keep it
-     * tight.  Override with DS4_ROCM_STREAM_FREE_RESERVE_GB.
+     * Headroom kept free on the device while growing the expert cache.  It
+     * must cover BLAS workspaces, decode scratch, transient graph buffers,
+     * per-step selected-expert staging, and driver bookkeeping.  Override
+     * with DS4_ROCM_STREAM_FREE_RESERVE_GB.
      */
     static int64_t cached = -1;
-    if (cached < 0) {
-        const char *env = getenv("DS4_ROCM_STREAM_FREE_RESERVE_GB");
-        uint64_t gib = 16;
-        if (env && env[0]) {
-            char *end = NULL;
-            errno = 0;
-            unsigned long v = strtoul(env, &end, 10);
-            if (end != env && *end == '\0' && errno == 0 && v >= 2 && v <= 64) {
-                gib = (uint64_t)v;
-            }
+    if (cached >= 0) return (uint64_t)cached;
+
+    const char *env = getenv("DS4_ROCM_STREAM_FREE_RESERVE_GB");
+    if (env && env[0]) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long v = strtoul(env, &end, 10);
+        if (end != env && *end == '\0' && errno == 0 && v >= 2 && v <= 64) {
+            cached = (int64_t)((uint64_t)v * 1024ull * 1024ull * 1024ull);
+            return (uint64_t)cached;
         }
-        cached = (int64_t)(gib * 1024ull * 1024ull * 1024ull);
     }
+
+    int integrated = 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+            integrated = prop.integrated;
+        } else {
+            (void)cudaGetLastError();
+        }
+    } else {
+        (void)cudaGetLastError();
+    }
+
+    if (integrated) {
+        cached = (int64_t)(16ull * 1024ull * 1024ull * 1024ull);
+        return (uint64_t)cached;
+    }
+
+    size_t free_b = 0;
+    size_t total_b = 0;
+    uint64_t total = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+        total = (uint64_t)total_b;
+    } else {
+        (void)cudaGetLastError();
+    }
+    const uint64_t min_reserve = 4ull * 1024ull * 1024ull * 1024ull;
+    const uint64_t pct_reserve = total / 20ull;
+    cached = (int64_t)(pct_reserve > min_reserve ? pct_reserve : min_reserve);
     return (uint64_t)cached;
 }
 
@@ -1654,6 +1743,7 @@ static int cuda_stream_resident_alloc(
                 (double)bytes / 1048576.0,
                 layer,
                 expert);
+        if (cuda_stream_cache_stats_on()) g_stream_cache_stats.alloc_failures++;
         return -1;
     }
     if (!pooled) {
@@ -1669,6 +1759,7 @@ static int cuda_stream_resident_alloc(
                     layer,
                     expert,
                     (double)cuda_stream_resident_free_reserve_bytes() / 1073741824.0);
+            if (cuda_stream_cache_stats_on()) g_stream_cache_stats.alloc_failures++;
             return -1;
         }
 
@@ -1686,6 +1777,7 @@ static int cuda_stream_resident_alloc(
                     (double)bytes / 1048576.0,
                     cudaGetErrorString(err));
             (void)cudaGetLastError();
+            if (cuda_stream_cache_stats_on()) g_stream_cache_stats.alloc_failures++;
             return -1;
         }
     }
@@ -1925,12 +2017,27 @@ static void cuda_stream_read_job_run(cuda_stream_read_job *job,
     job->uploaded = 0;
     job->errnum = 0;
     job->direct = 0;
-    if (!stage || job->bytes == 0 || g_model_fd < 0) {
+    if (!stage || job->bytes == 0 ||
+        (!g_ram_offload_mode && g_model_fd < 0)) {
         job->errnum = EINVAL;
         return;
     }
     job->host_raw = stage;
     job->host_buf = stage;
+    if (g_ram_offload_mode) {
+        if (!g_model_host_base ||
+            job->offset > g_model_registered_size ||
+            job->bytes > g_model_registered_size - job->offset ||
+            job->bytes > stage_bytes) {
+            job->errnum = EINVAL;
+            return;
+        }
+        memcpy(stage,
+               (const char *)g_model_host_base + job->offset,
+               (size_t)job->bytes);
+        job->ok = 1;
+        return;
+    }
 #if defined(__linux__) && defined(O_DIRECT)
     /*
      * Direct reads skip the page cache: no page allocation, no extra copy and
@@ -1989,7 +2096,9 @@ static int cuda_stream_read_job_upload(
         return 0;
     }
     job->uploaded = 1;
-    if (!job->direct) cuda_model_drop_file_pages(job->offset, job->bytes);
+    if (!g_ram_offload_mode && !job->direct) {
+        cuda_model_drop_file_pages(job->offset, job->bytes);
+    }
     return 1;
 }
 
@@ -2232,6 +2341,9 @@ static int cuda_stream_read_jobs_start(cuda_stream_read_job *jobs, uint32_t coun
         return 0;
     }
     cuda_stream_read_profile_note_jobs(jobs, count);
+    /* Phase 6: transfers become outstanding here. The gap between this and
+     * the matching wait is the window the caller can overlap other work in. */
+    g_stream_load_start_sec = cuda_wall_sec();
     g_stream_read_active_jobs = jobs;
     g_stream_read_active_count = count;
     g_stream_read_active_next = 0;
@@ -2247,7 +2359,8 @@ static int cuda_stream_read_jobs_start(cuda_stream_read_job *jobs, uint32_t coun
 static int cuda_stream_read_jobs_wait(cuda_stream_read_job *jobs, uint32_t count) {
     if (!jobs || count == 0) return 1;
     const int profile = g_stream_read_profile_enabled == 1;
-    const double wait_t0 = profile ? cuda_wall_sec() : 0.0;
+    const double wait_start_sec = cuda_wall_sec();
+    const double wait_t0 = wait_start_sec;
     pthread_mutex_lock(&g_stream_read_mutex);
     if (g_stream_read_active_jobs != jobs) {
         pthread_mutex_unlock(&g_stream_read_mutex);
@@ -2285,6 +2398,27 @@ static int cuda_stream_read_jobs_wait(cuda_stream_read_job *jobs, uint32_t count
             ok = 0;
         }
     }
+    if (ok && cuda_stream_cache_stats_on()) {
+        const double now = cuda_wall_sec();
+        g_stream_cache_stats.load_stall_sec += now - wait_start_sec;
+        if (g_stream_load_start_sec > 0.0) {
+            g_stream_cache_stats.load_inflight_sec += now - g_stream_load_start_sec;
+        }
+        for (uint32_t i = 0; i < count; i++) {
+            if (g_ram_offload_mode) {
+                g_stream_cache_stats.ram_copy_bytes += jobs[i].bytes;
+            } else {
+                g_stream_cache_stats.ssd_read_bytes += jobs[i].bytes;
+            }
+            /* Workers may have uploaded inline. Account for those here on the
+             * owning thread; whatever is left is counted by
+             * cuda_stream_selected_upload_read_jobs(). */
+            if (jobs[i].uploaded) {
+                g_stream_cache_stats.upload_bytes += jobs[i].bytes;
+            }
+        }
+    }
+    g_stream_load_start_sec = 0.0;
     return ok;
 }
 
@@ -2463,6 +2597,9 @@ static int cuda_stream_selected_upload_read_jobs(
                     cudaGetErrorString(err));
             (void)cudaGetLastError();
             return 0;
+        }
+        if (cuda_stream_cache_stats_on()) {
+            g_stream_cache_stats.upload_bytes += jobs[i].bytes;
         }
         if (!jobs[i].direct) {
             cuda_model_drop_file_pages(jobs[i].offset, jobs[i].bytes);
@@ -2764,8 +2901,9 @@ static int cuda_stream_resident_seed_experts(
     }
 
     const int use_fd =
-        g_model_fd >= 0 &&
-        (g_model_fd_host_base == NULL || model_map == g_model_fd_host_base);
+        g_ram_offload_mode ||
+        (g_model_fd >= 0 &&
+         (g_model_fd_host_base == NULL || model_map == g_model_fd_host_base));
     if (!use_fd && !cuda_stream_selected_ensure_stream()) return 1;
 
     cuda_stream_read_job read_jobs[DS4_ROCM_STREAM_READ_MAX_JOBS];
@@ -3202,8 +3340,9 @@ static int cuda_stream_batch_selected_prepare_from_host(
     memset(read_jobs, 0, sizeof(read_jobs));
     uint32_t read_job_count = 0;
     const int use_fd =
-        g_model_fd >= 0 &&
-        (g_model_fd_host_base == NULL || model_map == g_model_fd_host_base);
+        g_ram_offload_mode ||
+        (g_model_fd >= 0 &&
+         (g_model_fd_host_base == NULL || model_map == g_model_fd_host_base));
 
     const char *gate_host[DS4_ROCM_MAX_N_EXPERT] = {0};
     const char *up_host[DS4_ROCM_MAX_N_EXPERT] = {0};
@@ -4086,8 +4225,9 @@ static int cuda_stream_selected_load(
     uint32_t resident_mask = 0;
     uint32_t missing_mask = 0;
     const int use_fd =
-        g_model_fd >= 0 &&
-        (g_model_fd_host_base == NULL || model_map == g_model_fd_host_base);
+        g_ram_offload_mode ||
+        (g_model_fd >= 0 &&
+         (g_model_fd_host_base == NULL || model_map == g_model_fd_host_base));
 
     for (uint32_t i = 0; i < n_selected; i++) {
         if (selected_ids[i] < 0 || (uint32_t)selected_ids[i] >= n_total_expert) {
@@ -4475,6 +4615,11 @@ static int cuda_stream_selected_finish_pending_missing(uint32_t compact_mask) {
     }
     g_stream_selected_cache.loaded = compact_mask != 0 ? 1 : 0;
     memset(&g_stream_selected_pending, 0, sizeof(g_stream_selected_pending));
+    /* The staged reads and the compaction copies above are issued on the
+     * selected-upload stream, and this call can happen after the launch-time
+     * wait in routed_moe_launch(). Order stream 0 behind them again so the
+     * routed-expert kernels cannot read a half-written expert cache. */
+    if (!cuda_stream_selected_wait_upload_ready()) return 0;
     return 1;
 }
 
@@ -5350,6 +5495,16 @@ static int cuda_model_stage_read(void *stage, uint64_t stage_bytes,
                                  uint64_t offset, uint64_t bytes,
                                  const char **payload) {
     *payload = (const char *)stage;
+    if (g_ram_offload_mode) {
+        if (!g_model_host_base ||
+            offset > g_model_registered_size ||
+            bytes > g_model_registered_size - offset ||
+            bytes > stage_bytes) {
+            return 0;
+        }
+        memcpy(stage, (const char *)g_model_host_base + offset, (size_t)bytes);
+        return 1;
+    }
 #if defined(__linux__) && defined(O_DIRECT)
     if (g_model_direct_fd >= 0 && g_model_direct_align > 1 && g_model_file_size != 0) {
         const uint64_t aligned_off = cuda_round_down(offset, g_model_direct_align);
@@ -5772,6 +5927,11 @@ extern "C" void ds4_gpu_cleanup(void) {
         g_cuda_tmp = NULL;
         g_cuda_tmp_bytes = 0;
     }
+    if (g_cuda_moe_tmp) {
+        (void)cudaFree(g_cuda_moe_tmp);
+        g_cuda_moe_tmp = NULL;
+        g_cuda_moe_tmp_bytes = 0;
+    }
     for (size_t i = 0; i < 4; i++) {
         if (g_model_stage_event[i]) {
             (void)cudaEventDestroy(g_model_stage_event[i]);
@@ -6136,7 +6296,7 @@ extern "C" int ds4_gpu_set_model_fd(int fd) {
         g_model_direct_fd = -1;
     }
     g_model_direct_align = 1;
-    if (fd >= 0) {
+    if (fd >= 0 && !g_ram_offload_mode) {
         struct stat st;
         if (fstat(fd, &st) == 0 && st.st_size > 0) {
             g_model_file_size = (uint64_t)st.st_size;
@@ -6223,7 +6383,7 @@ extern "C" void ds4_gpu_print_memory_report(const char *label) {
             (double)cuda_model_image_bytes() / 1073741824.0,
             (double)g_model_range_bytes / 1073741824.0,
             (double)g_q8_f16_bytes / 1073741824.0,
-            (double)g_cuda_tmp_bytes / 1073741824.0);
+            (double)(g_cuda_tmp_bytes + g_cuda_moe_tmp_bytes) / 1073741824.0);
     fprintf(stderr, "\n");
 }
 
