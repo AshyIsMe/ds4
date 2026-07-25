@@ -177,7 +177,9 @@ Laguna S 2.1 support targets Poolside's official imatrix-quantized Q4_K_M GGUF.
 The current 63.56 GiB recipe uses Q4_K routed experts and Q8_0 signal-path
 weights. DwarfStar also accepts Poolside's earlier 70.01 GiB recipe with F16
 attention and mixed Q4_K/Q6_K experts. Metal supports both recipes with full
-model residency. ROCm supports the current Q8/Q4 recipe and can page routed
+model residency. ROCm supports the current Q8/Q4 recipe, including routed
+experts requantized to Q3_K or Q2_K (per-layer mixes such as antirez's
+`laguna-s-2.1-RoutedQ2_K-Last27Q3_K.gguf` are handled), and can page routed
 weights from a prefaulted GGUF mapping in system RAM (`--ram-offload`) or
 directly from the model file (`--ssd-streaming`). The legacy F16/Q6 recipe,
 distributed inference, CUDA, and the DFlash draft model remain unsupported for

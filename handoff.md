@@ -174,6 +174,31 @@ Verified equivalence, all bit-identical greedy output with `--temp 0`:
 against the default. The non-ROCm build still compiles (`make cpu`); the new
 decode path is confined to `DS4_ROCM_BUILD` so Metal and CUDA are untouched.
 
+## Q2_K/Q3_K routed experts (completed)
+
+ROCm now runs antirez's `laguna-s-2.1-RoutedQ2_K-Last27Q3_K.gguf` (44.95 GiB,
+routed layers 1-20 Q2_K and 21-47 Q3_K). This needed:
+
+- `cuda_block_q3_K` plus `dev_dot_q3_K_q8_K_block`. A Q3_K block is 110 bytes,
+  so it is only 2-byte aligned and cannot use the 32-bit loads the Q2_K/Q4_K
+  helpers rely on; the scale bytes are assembled by hand.
+- A `q3k_path` in `routed_moe_build_plan` and three kernels (gate/up, down,
+  and the single-token down sum). Q3_K has no sorted or expert-tile variants
+  yet, so it always takes the one-block-per-pair route.
+- Per-layer routed expert sizes. A mixed model previously reported 30.18 GiB
+  of "non-routed" weights, because every layer whose experts were off the slab
+  size class was mapped resident rather than streamed. ROCm's expert cache
+  already supports dedicated per-expert allocations, so those layers are now
+  streamed, and cache budgeting sizes from the widest expert.
+- The ROCm startup gate accepts Q2_K/Q3_K routed experts instead of only Q4_K.
+
+Validated on the RX 7900 XTX: 10.15 tok/s prefill, 5.15 tok/s generation, and
+a 64% expert-cache hit rate with no allocation failures. `--ram-offload` and
+`--ssd-streaming` are bit-identical, and the greedy continuation matches the
+Q4_K_M model for all 24 compared tokens. The Q3_K dequantization was also
+cross-checked offline against the Q4_K quantization of the same weights
+(correlation 0.989, 14.5% relative error, as expected for 3-bit vs 4-bit).
+
 ## Remaining Work
 
 1. Generate the Metal reference artifacts on the M3 Max and run the ROCm

@@ -440,6 +440,7 @@ static int routed_moe_q2_float_down_launch(
 
 typedef struct {
     int q4k_path;
+    int q3k_path;
     int iq2_path;
     int q2k_path;
     uint64_t gate_bytes;
@@ -489,9 +490,12 @@ static int routed_moe_build_plan(
         return 0;
     }
     plan->q4k_path = (gate_type == 12u && down_type == 12u);
+    plan->q3k_path = (gate_type == 11u && down_type == 11u);
     plan->iq2_path = (gate_type == 16u && down_type == 10u);
     plan->q2k_path = (gate_type == 10u && down_type == 10u);
-    if (!plan->q4k_path && !plan->iq2_path && !plan->q2k_path) return 0;
+    if (!plan->q4k_path && !plan->q3k_path && !plan->iq2_path && !plan->q2k_path) {
+        return 0;
+    }
     if (!cuda_u64_mul_checked(n_total_expert, gate_expert_bytes, &plan->gate_bytes) ||
         !cuda_u64_mul_checked(n_total_expert, down_expert_bytes, &plan->down_bytes) ||
         !cuda_model_range_fits(model_size, gate_offset, plan->gate_bytes) ||
@@ -552,6 +556,7 @@ static int routed_moe_launch(
         return 0;
     }
     const int q4k_path = plan.q4k_path;
+    const int q3k_path = plan.q3k_path;
     const int iq2_path = plan.iq2_path;
     const int q2k_path = plan.q2k_path;
     const uint64_t gate_bytes = plan.gate_bytes;
@@ -737,7 +742,10 @@ static int routed_moe_launch(
     if (!q2k_path && down->bytes >= xq_bytes && gate->bytes >= midq_bytes) {
         cuda_block_q8_K *xq = (cuda_block_q8_K *)down->ptr;
         cuda_block_q8_K *midq = (cuda_block_q8_K *)gate->ptr;
-        const uint32_t use_sorted_pairs = n_tokens > 1u &&
+        /* Q3_K has no sorted or expert-tile kernels yet, so it always takes
+         * the one-block-per-pair path. Correctness first; the tiled variants
+         * can follow once the recipe is validated. */
+        const uint32_t use_sorted_pairs = n_tokens > 1u && !q3k_path &&
             (!q4k_path || n_tokens >= 32u);
         const uint32_t use_expert_tiles = use_sorted_pairs;
         const uint32_t expert_tile_m = 8u;
@@ -1226,6 +1234,23 @@ static int routed_moe_launch(
                         n_expert,
                         write_gate_up,
                         clamp);
+                } else if (q3k_path) {
+                    moe_gate_up_mid_decode_q3K_qwarp32_kernel<<<qgrid, 256>>>(
+                        (float *)gate->ptr,
+                        (float *)up->ptr,
+                        (float *)mid->ptr,
+                        gate_w,
+                        up_w,
+                        xq,
+                        (const int32_t *)selected_exec->ptr,
+                        (const float *)weights->ptr,
+                        gate_expert_bytes,
+                        gate_row_bytes,
+                        xq_blocks,
+                        expert_mid_dim,
+                        n_expert,
+                        write_gate_up,
+                        clamp);
                 } else if (use_decode_lut_gate) {
                     moe_gate_up_mid_decode_lut_qwarp32_kernel<<<qgrid, 256>>>(
                         (float *)gate->ptr,
@@ -1395,6 +1420,17 @@ static int routed_moe_launch(
                         midq_blocks,
                         out_dim,
                         n_expert);
+                } else if (q3k_path) {
+                    moe_down_q3K_sum6_qwarp32_kernel<<<sgrid, 256>>>(
+                        (float *)out->ptr,
+                        down_w,
+                        midq,
+                        (const int32_t *)selected_exec->ptr,
+                        down_expert_bytes,
+                        down_row_bytes,
+                        midq_blocks,
+                        out_dim,
+                        n_expert);
                 } else {
                     moe_down_sum6_qwarp32_kernel<<<sgrid, 256>>>(
                         (float *)out->ptr,
@@ -1519,6 +1555,17 @@ static int routed_moe_launch(
             } else {
                 if (q4k_path) {
                     moe_down_q4K_qwarp32_kernel<<<dgrid, 256>>>(
+                        (float *)down->ptr,
+                        down_w,
+                        midq,
+                        (const int32_t *)selected_exec->ptr,
+                        down_expert_bytes,
+                        down_row_bytes,
+                        midq_blocks,
+                        out_dim,
+                        n_expert);
+                } else if (q3k_path) {
+                    moe_down_q3K_qwarp32_kernel<<<dgrid, 256>>>(
                         (float *)down->ptr,
                         down_w,
                         midq,

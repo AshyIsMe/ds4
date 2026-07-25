@@ -36,6 +36,13 @@ model unusable on hardware. Both were found by running the model and are fixed:
   half-written expert cache and produced NaN on the first routed layer. The
   function now re-orders stream 0 behind the upload stream before returning.
 
+Routed experts requantized to Q2_K or Q3_K are also supported, including
+per-layer mixes, which required adding a Q3_K block/dot implementation, a
+`q3k_path` with three kernels, and per-layer routed expert sizing throughout
+the streaming cache accounting. Q3_K currently has no sorted or expert-tile
+kernels, so it always takes the one-block-per-pair route; adding those is a
+performance follow-up.
+
 Remaining before the backend is complete: the automated Metal-reference
 accuracy suite still has to be generated on the M3 Max and run here, and the
 legacy F16/Q6 recipe and performance tuning remain follow-up work. Neither is

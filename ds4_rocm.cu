@@ -69,6 +69,19 @@ typedef struct {
     uint16_t dmin;
 } cuda_block_q2_K;
 
+/* Q3_K superblock: 3-bit weights split into a 2-bit field in qs and a high bit
+ * in hmask, with sixteen 6-bit scales packed into 12 bytes and a single fp16
+ * scale. 110 bytes, so consecutive blocks are only 2-byte aligned; anything
+ * reading these must avoid the 32-bit loads the Q2_K/Q4_K helpers use. */
+typedef struct {
+    uint8_t hmask[CUDA_QK_K / 8];
+    uint8_t qs[CUDA_QK_K / 4];
+    uint8_t scales[12];
+    uint16_t d;
+} cuda_block_q3_K;
+static_assert(sizeof(cuda_block_q3_K) == 110,
+              "Q3_K block must match the GGUF on-disk layout");
+
 typedef struct {
     uint16_t d;
     uint16_t dmin;

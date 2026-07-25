@@ -352,6 +352,60 @@ __device__ static void dev_dot_q4_K_q8_K_block8(
     }
 }
 
+/* Q3_K x Q8_K over one 256-element superblock.
+ *
+ * Follows the reference scalar layout: weights are a 2-bit field in qs plus a
+ * high bit in hmask, biased by -4 when the high bit is clear, and the sixteen
+ * 6-bit scales unpack from 12 bytes and are biased by -32. Unlike Q2_K and
+ * Q4_K there is no dmin/bsums term; Q3_K carries a single fp16 scale.
+ *
+ * A Q3_K block is 110 bytes, so the block pointer is only 2-byte aligned and
+ * the scale bytes are assembled by hand rather than loaded as uint32. */
+__device__ static float dev_dot_q3_K_q8_K_block(const cuda_block_q3_K *x,
+                                                const cuda_block_q8_K *y) {
+    const uint32_t kmask1 = 0x03030303u;
+    const uint32_t kmask2 = 0x0f0f0f0fu;
+    uint32_t auxs[4];
+    #pragma unroll
+    for (int i = 0; i < 3; i++) {
+        auxs[i] = (uint32_t)x->scales[4 * i + 0] |
+                  ((uint32_t)x->scales[4 * i + 1] << 8) |
+                  ((uint32_t)x->scales[4 * i + 2] << 16) |
+                  ((uint32_t)x->scales[4 * i + 3] << 24);
+    }
+    const uint32_t tmp = auxs[2];
+    auxs[2] = ((auxs[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    auxs[3] = ((auxs[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    auxs[0] = (auxs[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+    auxs[1] = (auxs[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    const int8_t *scales = (const int8_t *)auxs;
+
+    int32_t isum = 0;
+    /* Sixteen groups of sixteen weights. Group g starts at element 16*g, which
+     * fixes which 128-element half, which 2-bit field, and which hmask bit the
+     * group reads. All sixteen elements share those, so they are hoisted. */
+    #pragma unroll
+    for (int g = 0; g < 16; g++) {
+        const int outer = g >> 3;
+        const int sub = (g & 7) >> 1;
+        const int l0 = 16 * (g & 1);
+        const int shift = 2 * sub;
+        const int hbit = 4 * outer + sub;
+        const uint8_t *q3 = x->qs + 32 * outer + l0;
+        const uint8_t *hm = x->hmask + l0;
+        const int8_t *q8 = y->qs + 16 * g;
+        int32_t s = 0;
+        #pragma unroll
+        for (int l = 0; l < 16; l++) {
+            int32_t v = (int32_t)((q3[l] >> shift) & 3u);
+            if (((hm[l] >> hbit) & 1u) == 0u) v -= 4;
+            s += v * (int32_t)q8[l];
+        }
+        isum += s * ((int32_t)scales[g] - 32);
+    }
+    return dev_f16_to_f32(x->d) * y->d * (float)isum;
+}
+
 __device__ static float dev_dot_q2_K_q8_K_block(const cuda_block_q2_K *x, const cuda_block_q8_K *y) {
     const uint8_t *q2 = x->qs;
     const int8_t *q8 = y->qs;
@@ -1996,6 +2050,62 @@ __global__ static void moe_gate_up_mid_decode_q4K_qwarp32_kernel(
     }
 }
 
+/* Q3_K gate/up. Despite the name this covers batch prefill too: one block per
+ * (token, slot) pair, exactly like the Q4_K variant above. */
+__global__ static void moe_gate_up_mid_decode_q3K_qwarp32_kernel(
+        float *gate_out,
+        float *up_out,
+        float *mid_out,
+        const char *gate_base,
+        const char *up_base,
+        const cuda_block_q8_K *xq,
+        const int32_t *selected,
+        const float *weights,
+        uint64_t gate_expert_bytes,
+        uint64_t gate_row_bytes,
+        uint32_t xq_blocks,
+        uint32_t expert_mid_dim,
+        uint32_t n_expert,
+        uint32_t write_aux,
+        float clamp) {
+    uint32_t lane = threadIdx.x & 7u;
+    uint32_t row_lane = threadIdx.x >> 3u;
+    uint32_t pair = blockIdx.y;
+    uint32_t tok = pair / n_expert;
+    uint32_t slot = pair - tok * n_expert;
+    int32_t expert_i = selected[(uint64_t)tok * n_expert + slot];
+    if (expert_i < 0) expert_i = 0;
+    uint32_t expert = (uint32_t)expert_i;
+    const cuda_block_q8_K *xqb = xq + (uint64_t)tok * xq_blocks;
+    for (uint32_t rr = 0; rr < 4u; rr++) {
+        uint32_t row = blockIdx.x * 128u + row_lane + rr * 32u;
+        if (row >= expert_mid_dim) continue;
+        const cuda_block_q3_K *gr = (const cuda_block_q3_K *)(gate_base + (uint64_t)expert * gate_expert_bytes + (uint64_t)row * gate_row_bytes);
+        const cuda_block_q3_K *ur = (const cuda_block_q3_K *)(up_base + (uint64_t)expert * gate_expert_bytes + (uint64_t)row * gate_row_bytes);
+        float gate = 0.0f;
+        float up = 0.0f;
+        for (uint32_t b = lane; b < xq_blocks; b += 8u) {
+            gate += dev_dot_q3_K_q8_K_block(gr + b, xqb + b);
+            up += dev_dot_q3_K_q8_K_block(ur + b, xqb + b);
+        }
+        gate = quarter_warp_sum_f32(gate, lane);
+        up = quarter_warp_sum_f32(up, lane);
+        if (lane == 0) {
+            if (clamp > 1.0e-6f) {
+                if (gate > clamp) gate = clamp;
+                if (up > clamp) up = clamp;
+                if (up < -clamp) up = -clamp;
+            }
+            const uint64_t off = (uint64_t)pair * expert_mid_dim + row;
+            if (write_aux) {
+                gate_out[off] = gate;
+                up_out[off] = up;
+            }
+            mid_out[off] = (gate / (1.0f + expf(-gate))) * up * weights[(uint64_t)tok * n_expert + slot];
+        }
+    }
+}
+
 __global__ static void moe_gate_up_mid_q2K_decode_q8_qwarp32_kernel(
         float *gate_out,
         float *up_out,
@@ -2142,6 +2252,63 @@ __global__ static void moe_down_sum6_qwarp32_ptrs_batch_kernel(
         if (lane == 0) total += acc;
     }
     if (lane == 0) out[(uint64_t)tok * out_dim + row] = total;
+}
+
+/* Q3_K down for a single token: sums every selected slot into one output row. */
+__global__ static void moe_down_q3K_sum6_qwarp32_kernel(
+        float *out,
+        const char *down_base,
+        const cuda_block_q8_K *midq,
+        const int32_t *selected,
+        uint64_t down_expert_bytes,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim,
+        uint32_t n_expert) {
+    uint32_t lane = threadIdx.x & 7u;
+    uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    if (row >= out_dim) return;
+    float total = 0.0f;
+    #pragma unroll
+    for (uint32_t slot = 0; slot < DS4_ROCM_N_EXPERT_USED; slot++) {
+        if (slot >= n_expert) continue;
+        int32_t expert_i = selected[slot];
+        if (expert_i < 0) expert_i = 0;
+        const cuda_block_q3_K *wr = (const cuda_block_q3_K *)(down_base + (uint64_t)(uint32_t)expert_i * down_expert_bytes + (uint64_t)row * down_row_bytes);
+        const cuda_block_q8_K *xq = midq + (uint64_t)slot * midq_blocks;
+        float acc = 0.0f;
+        for (uint32_t b = lane; b < midq_blocks; b += 8u) acc += dev_dot_q3_K_q8_K_block(wr + b, xq + b);
+        acc = quarter_warp_sum_f32(acc, lane);
+        if (lane == 0) total += acc;
+    }
+    if (lane == 0) out[row] = total;
+}
+
+/* Q3_K down, one block per (token, slot) pair. */
+__global__ static void moe_down_q3K_qwarp32_kernel(
+        float *down_out,
+        const char *down_base,
+        const cuda_block_q8_K *midq,
+        const int32_t *selected,
+        uint64_t down_expert_bytes,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim,
+        uint32_t n_expert) {
+    uint32_t lane = threadIdx.x & 7u;
+    uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    uint32_t pair = blockIdx.y;
+    if (row >= out_dim) return;
+    uint32_t tok = pair / n_expert;
+    uint32_t slot = pair - tok * n_expert;
+    int32_t expert_i = selected[(uint64_t)tok * n_expert + slot];
+    if (expert_i < 0) expert_i = 0;
+    const cuda_block_q3_K *wr = (const cuda_block_q3_K *)(down_base + (uint64_t)(uint32_t)expert_i * down_expert_bytes + (uint64_t)row * down_row_bytes);
+    const cuda_block_q8_K *xq = midq + (uint64_t)pair * midq_blocks;
+    float acc = 0.0f;
+    for (uint32_t b = lane; b < midq_blocks; b += 8u) acc += dev_dot_q3_K_q8_K_block(wr + b, xq + b);
+    acc = quarter_warp_sum_f32(acc, lane);
+    if (lane == 0) down_out[(uint64_t)pair * out_dim + row] = acc;
 }
 
 __global__ static void moe_down_q4K_sum6_qwarp32_kernel(

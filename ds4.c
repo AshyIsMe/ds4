@@ -4677,15 +4677,63 @@ static DS4_MAYBE_UNUSED bool weights_streaming_layer_experts_uniform(
     return bytes == base;
 }
 
+/* Largest per-expert size across routed layers.
+ *
+ * A mixed-precision model has no single per-expert size, so cache budgeting
+ * has to assume the worst case; sizing from the first routed layer would
+ * over-promise whenever a later layer carries wider experts. */
+static DS4_MAYBE_UNUSED bool ds4_streaming_routed_expert_max_bytes(
+        const ds4_weights *weights,
+        uint64_t          *per_expert_bytes_out) {
+    if (per_expert_bytes_out) *per_expert_bytes_out = 0;
+    if (!weights || !per_expert_bytes_out) return false;
+    uint64_t max_bytes = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        uint64_t bytes = 0;
+        if (!streaming_layer_routed_expert_bytes(&weights->layer[il], &bytes)) {
+            continue;
+        }
+        if (bytes > max_bytes) max_bytes = bytes;
+    }
+    if (max_bytes == 0) return false;
+    *per_expert_bytes_out = max_bytes;
+    return true;
+}
+
+/* Whether a layer's routed experts can be served by the streaming expert
+ * cache instead of being mapped resident.
+ *
+ * The uniform-size test above exists because the cache pools a single slab
+ * size class, and layers off that class are otherwise read through mapped
+ * model views. The ROCm cache also supports dedicated per-expert allocations
+ * (see the pooled flag on its resident entries), so a mixed-precision Laguna
+ * layer is still streamable there. Mapped views are not an option on ROCm
+ * anyway: streaming mode refuses host-pointer fallback, so a mixed model
+ * would otherwise demand tens of GiB resident. Other backends and families
+ * keep the original behaviour. */
+static DS4_MAYBE_UNUSED bool weights_streaming_layer_experts_cacheable(
+        const ds4_weights *w,
+        uint32_t           il) {
+#ifdef DS4_ROCM_BUILD
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LAGUNA) return true;
+#endif
+    return weights_streaming_layer_experts_uniform(w, il);
+}
+
 static uint32_t ds4_streaming_cache_experts_for_byte_budget(
         const ds4_weights *weights,
         uint64_t           bytes,
         uint64_t          *per_expert_bytes_out) {
     uint64_t per_expert_bytes = 0;
     if (per_expert_bytes_out) *per_expert_bytes_out = 0;
-    if (!weights ||
-        bytes == 0 ||
-        !ds4_streaming_routed_expert_bytes(weights, &per_expert_bytes)) {
+    /* Size a mixed-precision model's cache from its widest expert so the
+     * count this returns cannot exceed the byte budget once the larger
+     * layers are the ones actually resident. */
+    const bool measured = weights &&
+        (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LAGUNA ?
+             ds4_streaming_routed_expert_max_bytes(weights, &per_expert_bytes) :
+             ds4_streaming_routed_expert_bytes(weights, &per_expert_bytes));
+    if (!measured || bytes == 0) {
         return 0;
     }
     if (per_expert_bytes_out) *per_expert_bytes_out = per_expert_bytes;
@@ -6689,7 +6737,7 @@ static void model_map_span_vec_include_layer_decode(
         uint32_t                il) {
     const ds4_layer_weights *l = &w->layer[il];
     model_map_span_vec_include_layer_decode_static(spans, l);
-    if (!weights_streaming_layer_experts_uniform(w, il) ||
+    if (!weights_streaming_layer_experts_cacheable(w, il) ||
         (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA &&
          !glm_stream_decode_experts_are_streamed(w, l, il)) ||
         glm_stream_resident_decode_layer_enabled(l, il)) {
@@ -47574,7 +47622,7 @@ static DS4_MAYBE_UNUSED bool laguna_decode_experts_are_streamed(
     return false;
 #else
     if (!w || !l) return false;
-    if (!weights_streaming_layer_experts_uniform(w, il)) return false;
+    if (!weights_streaming_layer_experts_cacheable(w, il)) return false;
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA &&
         !glm_stream_decode_experts_are_streamed(w, l, il)) {
         return false;
@@ -55696,7 +55744,14 @@ static bool ds4_engine_configure_streaming_auto_cache(ds4_engine *e) {
     }
 
     uint64_t per_expert_bytes = 0;
-    if (!ds4_streaming_routed_expert_bytes(&e->weights, &per_expert_bytes)) {
+    /* A mixed-precision model has no single per-expert size. Budget from the
+     * largest so the cache cannot be sized on the assumption that every
+     * expert is as small as the first routed layer's. */
+    const bool per_expert_ok =
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_LAGUNA ?
+            ds4_streaming_routed_expert_max_bytes(&e->weights, &per_expert_bytes) :
+            ds4_streaming_routed_expert_bytes(&e->weights, &per_expert_bytes);
+    if (!per_expert_ok) {
         fprintf(stderr,
                 "ds4: SSD streaming auto cache could not measure routed expert size\n");
         return false;
@@ -57850,6 +57905,17 @@ static int ds4_engine_open_internal(ds4_engine **out,
             const ds4_layer_weights *sparse =
                 DS4_N_LAYER > DS4_N_LEADING_DENSE ?
                     &e->weights.layer[DS4_N_LEADING_DENSE] : NULL;
+            /* Routed experts may be requantized per layer, so accept every
+             * type the routed-MoE kernels implement rather than pinning this
+             * to Q4_K. Anything else still fails here with a clear message
+             * instead of deep inside a kernel launch. */
+            const uint32_t routed_type =
+                sparse && sparse->ffn_gate_exps ?
+                    sparse->ffn_gate_exps->type : 0u;
+            const bool routed_type_ok =
+                routed_type == DS4_TENSOR_Q4_K ||
+                routed_type == DS4_TENSOR_Q3_K ||
+                routed_type == DS4_TENSOR_Q2_K;
             const bool revised_layout =
                 sparse &&
                 sparse->attn_q && sparse->attn_q->type == DS4_TENSOR_Q8_0 &&
@@ -57859,12 +57925,11 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     sparse->attn_gate->type == DS4_TENSOR_Q8_0 &&
                 sparse->attn_output &&
                     sparse->attn_output->type == DS4_TENSOR_Q8_0 &&
-                sparse->ffn_gate_exps &&
-                    sparse->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
+                routed_type_ok &&
                 sparse->ffn_up_exps &&
-                    sparse->ffn_up_exps->type == DS4_TENSOR_Q4_K &&
+                    sparse->ffn_up_exps->type == routed_type &&
                 sparse->ffn_down_exps &&
-                    sparse->ffn_down_exps->type == DS4_TENSOR_Q4_K &&
+                    sparse->ffn_down_exps->type == routed_type &&
                 sparse->ffn_gate_shexp &&
                     sparse->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 &&
                 sparse->ffn_up_shexp &&
@@ -58304,14 +58369,26 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     routed++;
                     if (!weights_streaming_layer_experts_uniform(&e->weights, il)) boosted++;
                 }
-                if (boosted > 0) {
+                /* Off-class layers still stream on ROCm; they are served by
+                 * dedicated per-expert allocations rather than the slab, so
+                 * the bypass warnings below do not apply there. */
+                const bool off_class_still_cached =
+                    weights_streaming_layer_experts_cacheable(&e->weights,
+                                                              DS4_N_LEADING_DENSE);
+                if (boosted > 0 && off_class_still_cached) {
+                    fprintf(stderr,
+                            "ds4: SSD streaming mixed-precision model: %u/%u routed layers "
+                            "are off the slab size class and use dedicated expert "
+                            "allocations\n",
+                            boosted, routed);
+                } else if (boosted > 0) {
                     fprintf(stderr,
                             "ds4: SSD streaming mixed-precision model: %u/%u routed layers "
                             "off the slab size class will bypass the expert cache and read "
                             "experts via mapped model views\n",
                             boosted, routed);
                 }
-                if (boosted * 2 > routed) {
+                if (boosted * 2 > routed && !off_class_still_cached) {
                     fprintf(stderr,
                             "ds4: WARNING: the majority of routed layers (%u/%u) are off the "
                             "slab size class (is the FIRST routed layer itself boosted?); "
